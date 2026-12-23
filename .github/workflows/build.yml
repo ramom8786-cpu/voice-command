@@ -18,7 +18,17 @@ jobs:
         run: brew install portaudio
       - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests pyinstaller
       - if: runner.os == 'Windows'
-        run: pyinstaller --onefile --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
+        shell: bash
+        run: |
+          cat > ver.txt <<'END'
+          VSVersionInfo(
+            ffi=FixedFileInfo(filevers=(1,0,0,0), prodvers=(1,0,0,0)),
+            kids=[StringFileInfo([StringTable('040904B0', [
+              StringStruct('CompanyName', 'Om Prasad'), StringStruct('ProductName', 'Voice Bar'),
+              StringStruct('FileDescription', 'Voice Bar by Om Prasad'), StringStruct('LegalCopyright', 'Om Prasad')])]),
+              VarFileInfo([VarStruct('Translation', [1033, 1200])])])
+          END
+          pyinstaller --version-file ver.txt --onefile --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
       - if: runner.os == 'macOS'
         run: |
           pyinstaller --windowed --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
