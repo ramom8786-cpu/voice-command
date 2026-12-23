@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import simpledialog
 import pyautogui, pyperclip, requests
 import speech_recognition as sr
+from PIL import Image, ImageDraw, ImageTk
 
 try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception: pass
@@ -130,33 +131,73 @@ def listen():
             ui("status", str(e)[:60]); time.sleep(4)
 
 # ---- the now bar ----
-BG, KEY, W, H = "#0f1117", "#010203", 560, 48
+KEY, BG = "#010203", "#000000"
 root = tk.Tk(); root.overrideredirect(True); root.attributes("-topmost", True)
-root.geometry(f"{W}x{H}+{(root.winfo_screenwidth() - W) // 2}+8"); root.configure(bg=KEY)
-if not MAC: root.attributes("-transparentcolor", KEY)   # gives rounded corners
-c = tk.Canvas(root, width=W, height=H, bg=KEY, highlightthickness=0); c.pack()
+S = 1.0 if MAC else max(1.0, root.winfo_fpixels("1i") / 96)   # follow Windows display scaling
+W, H = 640, 80
+def px(v): return int(round(v * S))
+root.geometry(f"{px(W)}x{px(H)}+{(root.winfo_screenwidth() - px(W)) // 2}+{px(14)}")
+root.configure(bg=KEY)
+if not MAC: root.attributes("-transparentcolor", KEY)
+c = tk.Canvas(root, width=px(W), height=px(H), bg=KEY, highlightthickness=0); c.pack()
 FONT = "Helvetica" if MAC else "Segoe UI"
 
-def pill(x1, y1, x2, y2, fill, tag=""):
-    d = y2 - y1
-    c.create_oval(x1, y1, x1 + d, y2, fill=fill, outline=fill, tags=tag)
-    c.create_oval(x2 - d, y1, x2, y2, fill=fill, outline=fill, tags=tag)
-    c.create_rectangle(x1 + d / 2, y1, x2 - d / 2, y2, fill=fill, outline=fill, tags=tag)
+def art(w, h, paint):               # draw 4x larger, then shrink for smooth edges
+    k = 4 * S
+    img = Image.new("RGB", (int(w * k), int(h * k)), BG)
+    d = ImageDraw.Draw(img)
+    paint(d, lambda *v: [n * k for n in v], lambda n: max(1, int(n * k)))
+    return img.resize((px(w), px(h)), Image.LANCZOS)
 
-def button(tag, x1, x2, label, fill, cmd):
-    pill(x1, 9, x2, H - 9, fill, tag)
-    c.create_text((x1 + x2) / 2, H / 2, text=label, fill="white", font=(FONT, 10, "bold"), tags=tag)
+def icon(kind, fill):
+    def paint(d, at, t):
+        d.ellipse(at(1, 1, 47, 47), fill=fill)
+        ink = "white"
+        if kind == "power":
+            d.arc(at(14, 15, 34, 35), -55, 235, fill=ink, width=t(3))
+            d.line(at(24, 11, 24, 24), fill=ink, width=t(3))
+        elif kind == "settings":
+            for y, x in ((16, 29), (24, 18), (32, 27)):
+                d.line(at(13, y, 35, y), fill=ink, width=t(2))
+                d.ellipse(at(x - 4, y - 4, x + 4, y + 4), fill=ink)
+        elif kind in ("close", "no"):
+            d.line(at(17, 17, 31, 31), fill=ink, width=t(3)); d.line(at(31, 17, 17, 31), fill=ink, width=t(3))
+        elif kind == "yes":
+            d.line(at(14, 25, 21, 32, 34, 17), fill=ink, width=t(3), joint="curve")
+        else:                       # microphone
+            d.rounded_rectangle(at(19, 10, 29, 28), radius=t(5), fill=ink)
+            d.arc(at(14, 15, 34, 34), 0, 180, fill=ink, width=t(3))
+            d.line(at(24, 33, 24, 39), fill=ink, width=t(3))
+    return ImageTk.PhotoImage(art(48, 48, paint))
+
+# the floating black capsule (hard outer edge so no halo shows)
+big = Image.new("L", (px(W) * 4, px(H) * 4), 0)
+ImageDraw.Draw(big).rounded_rectangle((0, 0, big.width - 1, big.height - 1), radius=big.height // 2, fill=255)
+mask = big.resize((px(W), px(H))).point(lambda a: 255 if a > 127 else 0)
+base = Image.new("RGB", (px(W), px(H)), KEY); base.paste(BG, mask=mask)
+ImageDraw.Draw(base).rounded_rectangle((1, 1, px(W) - 2, px(H) - 2), radius=px(H) // 2, outline="#2c2c2e")
+capsule = ImageTk.PhotoImage(base)
+c.create_image(0, 0, image=capsule, anchor="nw")
+
+orbs = [icon("mic", col) for col in ("#0a84ff", "#5e5ce6", "#bf5af2", "#5e5ce6")]
+grey = icon("mic", "#3a3a3c")
+orb = c.create_image(px(42), px(40), image=grey)
+title = c.create_text(px(78), px(28), anchor="w", fill="white", font=(FONT, -px(17), "bold"))
+status = c.create_text(px(78), px(53), anchor="w", fill="#a1a1a6", font=(FONT, -px(14)))
+pics = {}
+
+def button(tag, x, kind, fill, cmd):
+    c.delete(tag)
+    pics[tag] = icon(kind, fill)
+    c.create_image(px(x), px(40), image=pics[tag], tags=tag)
     c.tag_bind(tag, "<Button-1>", lambda e: cmd())
 
-pill(0, 0, W, H, "#3b4263"); pill(1, 1, W - 1, H - 1, BG)
-dot = c.create_oval(18, 19, 28, 29, fill="#6b7280", outline="")
-status = c.create_text(40, H / 2, text="Off. Not listening.", anchor="w", fill="#f3f4f6", font=(FONT, 10))
-
-def say(text): c.itemconfig(status, text=text[:48])
+def say(text):
+    c.itemconfig(status, text=text if len(text) <= 46 else text[:45] + "…")
+    c.itemconfig(title, text=cfg["wake"].title())
 
 def power(on):
-    c.delete("power")
-    button("power", 398, 474, "Turn off" if on else "Turn on", "#374151" if on else "#6d5dfc", toggle)
+    button("power", 486, "power", "#30d158" if on else "#3a3a3c", toggle)
 
 def toggle(msg="Off. Not listening."):
     if active.is_set(): active.clear(); power(False); say(msg)
@@ -171,12 +212,13 @@ def settings():
     say(f"Say “{cfg['wake']}”" if active.is_set() else "Saved")
 
 power(False)
-button("gear", 482, 514, "⚙", "#1f2433", settings)
-button("close", 518, 550, "✕", "#1f2433", root.destroy)
+button("gear", 542, "settings", "#2c2c2e", settings)
+button("close", 598, "close", "#2c2c2e", root.destroy)
+say("Off. Not listening.")
 
 def pulse(n=0):
-    color = ("#22d3ee", "#60a5fa", "#a78bfa", "#60a5fa")[n % 4] if active.is_set() else "#6b7280"
-    c.itemconfig(dot, fill=color); root.after(350, pulse, n + 1)
+    c.itemconfig(orb, image=orbs[n % 4] if active.is_set() else grey)
+    root.after(350, pulse, n + 1)
 
 def poll():
     while not events.empty():
@@ -185,10 +227,12 @@ def poll():
         elif kind == "hide": root.attributes("-alpha", 0.0)
         elif kind == "show": root.attributes("-alpha", 1.0)
         elif kind == "confirm":
-            say("Allow: " + rest[0][:35]); c.delete("power")
-            button("ask", 350, 410, "Yes", "#16a34a", lambda: answer.put(True))
-            button("ask", 414, 474, "No", "#dc2626", lambda: answer.put(False))
-        elif kind == "unconfirm": c.delete("ask"); power(active.is_set())
+            say("Allow: " + rest[0]); c.delete("power", "gear")
+            button("yes", 486, "yes", "#30d158", lambda: answer.put(True))
+            button("no", 542, "no", "#ff453a", lambda: answer.put(False))
+        elif kind == "unconfirm":
+            c.delete("yes", "no"); power(active.is_set())
+            button("gear", 542, "settings", "#2c2c2e", settings)
         elif kind == "off" and active.is_set(): toggle(rest[0])
     root.after(50, poll)
 
