@@ -10,6 +10,7 @@ import math, shutil
 from tkinter import simpledialog, messagebox
 import pyautogui, pyperclip, requests
 import speech_recognition as sr
+import features
 from urllib.parse import quote
 from xml.etree import ElementTree
 from PIL import Image, ImageDraw, ImageTk
@@ -264,6 +265,7 @@ def run(command):
     command = re.sub(r"what'?s ?app|whats app", "whatsapp", command.strip(" .?!"))
     command = re.sub(r"^(please |can you |could you )+|( please)$", "", command)
     ui("mode", "thinking"); ui("status", "Heard: " + command)
+    if features.handle(command): return
     if local(command): return
     search = re.match(r"(?:search|google)(?: for)? (.+)", command)
     if search:
@@ -485,5 +487,6 @@ def poll():
         elif kind == "update": view["update"] = rest[0]; buttons(); say("New update available")
     root.after(40, poll)
 
+features.setup(globals())
 threading.Thread(target=listen, daemon=True).start()
 draw(); poll(); animate(); root.after(500, offer_install); root.mainloop()
