@@ -12,14 +12,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - shell: bash
+        run: printf 'BUILD=%s\nREPO="%s"\n' "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" > version.py
       - if: runner.os == 'macOS'
         run: brew install portaudio
       - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests pyinstaller
       - if: runner.os == 'Windows'
-        run: pyinstaller --onefile --noconsole --name VoiceBar --collect-all speech_recognition app.pyw
+        run: pyinstaller --onefile --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
       - if: runner.os == 'macOS'
         run: |
-          pyinstaller --windowed --name VoiceBar --collect-all speech_recognition app.pyw
+          pyinstaller --windowed --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
           plutil -insert NSMicrophoneUsageDescription -string "VoiceBar listens for your voice commands." dist/VoiceBar.app/Contents/Info.plist
           codesign --force --deep --sign - dist/VoiceBar.app
           cd dist && ditto -c -k --keepParent VoiceBar.app VoiceBar-mac.zip
@@ -29,3 +31,19 @@ jobs:
           path: |
             dist/VoiceBar.exe
             dist/VoiceBar-mac.zip
+  release:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: |
+          test -f "$(find out -name VoiceBar.exe)"
+          gh release create "v$GITHUB_RUN_NUMBER" $(find out -type f) --repo "$GITHUB_REPOSITORY" --title "Version $GITHUB_RUN_NUMBER" --notes "New version"
+        env:
+          GH_TOKEN: ${{ github.token }}
