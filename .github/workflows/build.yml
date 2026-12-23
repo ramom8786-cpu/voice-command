@@ -1,0 +1,31 @@
+name: Build apps
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'macOS'
+        run: brew install portaudio
+      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests pyinstaller
+      - if: runner.os == 'Windows'
+        run: pyinstaller --onefile --noconsole --name VoiceBar --collect-all speech_recognition app.pyw
+      - if: runner.os == 'macOS'
+        run: |
+          pyinstaller --windowed --name VoiceBar --collect-all speech_recognition app.pyw
+          plutil -insert NSMicrophoneUsageDescription -string "VoiceBar listens for your voice commands." dist/VoiceBar.app/Contents/Info.plist
+          codesign --force --deep --sign - dist/VoiceBar.app
+          cd dist && ditto -c -k --keepParent VoiceBar.app VoiceBar-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceBar-${{ runner.os }}
+          path: |
+            dist/VoiceBar.exe
+            dist/VoiceBar-mac.zip
