@@ -1,5 +1,5 @@
 """Book reading, quiz, METAR, reminders, routines, briefing, themes."""
-import audioop, base64, collections, io, os, pathlib, re, subprocess, sys, threading, time, webbrowser
+import audioop, base64, collections, difflib, io, os, pathlib, re, subprocess, sys, tempfile, threading, time, webbrowser
 import tkinter as tk
 from tkinter import ttk
 from urllib.parse import quote
@@ -21,6 +21,10 @@ def setup(namespace):
     global app, base_buttons
     app = namespace
     base_buttons = app["buttons"]
+    global base_ack, base_run, base_gemini, base_voice_tts
+    base_ack, base_run, base_gemini, base_voice_tts = app["ack"], app["run"], app["gemini"], app["tts"]
+    app["rec"].pause_threshold, app["rec"].non_speaking_duration = 0.8, 0.4   # don't cut sentences off
+    app.update(hear=hear, wake_match=wake_match, ack=ack, run=run, gemini=gemini, tts=tts)
     app.update(buttons=buttons, settings=settings, voice=voice, speak=speak, listen=listen)
     theme(app["cfg"].get("theme"))
 
@@ -201,7 +205,7 @@ def speak(text):
         if rest: app["ui"]("mode", "listening"); said = rest()
         if said is None: return
         command = re.sub(rf"^(hey )?{re.escape(app['cfg']['wake'].lower())}\b", "", said).strip(" ,.")
-        if re.match(r"(stop|cancel|quiet|enough|bas)\b", command): return app["ack"]("Okay.")
+        if re.match(r"(stop|cancel|quiet|enough|bas\b|रुको|बस|ఆపు)", command): return app["ack"]("Okay.")
         if command: app["run"](command)
         elif said: app["ack"]("Yes?"); app["run"](app["hear"](6))
         i = now["i"]
@@ -213,17 +217,26 @@ def listen():
         try:
             with sr.Microphone(device_index=inputs().get(cfg.get("mic"))) as source:
                 app["mic"] = source
-                app["rec"].adjust_for_ambient_noise(source, 0.4)
+                app["rec"].adjust_for_ambient_noise(source, 0.6)
+                app["rec"].energy_threshold = min(max(app["rec"].energy_threshold, 80), 600)   # never too deaf or too jumpy
+                seen, checked = devices(), time.time()
                 opened = time.time()
                 while active.is_set() and not changed.is_set() and time.time() - opened < 60:   # reopen picks up new headphones
                     always = cfg.get("always")
                     app["ui"]("mode", "listening")
                     app["ui"]("status", "Listening. Just speak." if always else f"Say “Hey {cfg['wake']}”")
                     said = app["hear"](3)
+                    if said: app["ui"]("status", "Heard: " + said)
+                    if time.time() - checked > 5:
+                        checked, current = time.time(), devices()
+                        if current != seen:                      # headphones plugged or unplugged
+                            while app["spare"]: app["spare"].pop().kill()
+                            app["ack"]("Audio device changed. I'm using " + current[0]); changed.set()
                     m = app["wake_match"](said)
                     command = m[1].strip(" ,.") if m else (said if always else "")
                     if m and not command: app["ack"]("Yes?"); command = app["hear"](6)
                     if len(command) < 3 or not active.is_set() or changed.is_set() and not command: continue
+                    command = english(command)
                     if cfg.get("always") and not m and re.search(SEND, command) and not app["confirm"](command):
                         continue
                     app["run"](command)
@@ -256,6 +269,9 @@ def settings():
         e = tk.Entry(w, width=38, bg="#1b1b2b", fg="white", insertbackground="white", relief="flat",
                      font=("Segoe UI", 11), show="•" if key == "key" else "")
         e.insert(0, cfg.get(key, "")); e.pack(ipady=6); entries[key] = e
+    label("Language")
+    lang = ttk.Combobox(w, width=40, state="readonly", values=list(LANGS))
+    lang.set(next((n for n, v in LANGS.items() if v == cfg["lang"]), "English (India)")); lang.pack()
     boxes = {}
     for key, text, names in (("mic", "Microphone", list(inputs())), ("speaker", "Speaker or headphones", outputs())):
         label(text)
@@ -272,9 +288,12 @@ def settings():
             if e.get().strip() or key == "city": cfg[key] = e.get().strip()
         for key, b in boxes.items(): cfg[key] = "" if b.get() == "Windows default" else b.get()
         for key, v in checks.items(): cfg[key] = v.get()
+        cfg["lang"] = LANGS[lang.get()]
         save(); changed.set()
         while app["spare"]: app["spare"].pop().kill()
         w.destroy(); app["draw"]()
+    tk.Button(w, text="Test sound", bg="#1b1b2b", fg="white", relief="flat",
+              command=lambda: app["tts"]("This is Voice Bar. You can hear me.")).pack(pady=(12, 0))
     tk.Button(w, text="Save", command=done, bg="#6d5dfc", fg="white", relief="flat",
               font=("Segoe UI", 11, "bold"), padx=30, pady=6).pack(pady=(16, 0))
 
@@ -312,3 +331,81 @@ def handle(command):
     m = re.match(r"play (?!.*\b(?:youtube|spotify|chrome)\b)(.+)", command)
     if m: music(re.sub(r"^(some |a )?(music|song)s?$", "popular songs", m[1])); return True
     return extras(command)
+
+# ---- better listening and languages ----
+LANGS = {"English (India)": "en-IN", "English (UK)": "en-GB", "English (US)": "en-US", "Hindi": "hi-IN", "Telugu": "te-IN"}
+SCRIPT_NAMES = {"jarvis": ["जार्विस", "జార్విస్"]}
+
+def devices():
+    """(default microphone, every device) - changes when headphones are plugged in or out."""
+    p = app["sr"].Microphone.get_pyaudio().PyAudio()
+    try:
+        names = tuple(p.get_device_info_by_index(i)["name"] for i in range(p.get_device_count()))
+        return (p.get_default_input_device_info()["name"], names)
+    finally:
+        p.terminate()
+
+def flush():
+    """Throw away sound recorded while the app was talking, so it never hears itself."""
+    try:
+        stream = app["mic"].stream.pyaudio_stream
+        while stream.get_read_available() >= 1024: stream.read(1024, exception_on_overflow=False)
+    except Exception:
+        pass
+
+def hear(wait, limit=12):
+    sr, rec = app["sr"], app["rec"]
+    try:
+        audio = rec.listen(app["mic"], timeout=wait, phrase_time_limit=limit)
+        return rec.recognize_google(audio, language=app["cfg"]["lang"]).lower()
+    except (sr.WaitTimeoutError, sr.UnknownValueError):
+        return ""
+    except sr.RequestError:
+        app["ui"]("status", "Speech service unreachable. Check internet."); time.sleep(1)
+        return ""
+
+def wake_match(said):
+    """Accept near misses of the wake name, such as 'jarves' for 'jarvis'."""
+    wake = app["cfg"]["wake"].lower()
+    names = [wake] + SCRIPT_NAMES.get(wake, [])
+    words = said.split()
+    size = len(wake.split())
+    for i in range(min(3, len(words))):              # only near the start
+        piece = " ".join(words[i:i + size]).strip(",.")
+        if piece in names or (len(wake) > 3 and difflib.SequenceMatcher(None, piece, wake).ratio() >= 0.72):
+            return (said, " ".join(words[i + size:]))
+    return None
+
+def ack(text):
+    base_ack(text); flush()
+
+def english(command):
+    if command.isascii() or not command: return command
+    out = ai("Translate this voice command into a short plain English command such as 'open youtube'. "
+             "Keep contact names and any message to be sent in the original language. Output only the command.", command)
+    return out.lower().strip(" .")
+
+def run(command):
+    base_run(english(command)); flush()
+
+def gemini(body):
+    language = {"hi-IN": "Hindi", "te-IN": "Telugu"}.get(app["cfg"]["lang"])
+    if language:
+        part = body["systemInstruction"]["parts"][0]
+        body = {**body, "systemInstruction": {"parts": [{"text": part["text"] +
+                f" Write spoken answers in {language}. Keep JSON keys, action names, CONTROL and translations of commands in English."}]}}
+    return base_gemini(body)
+
+def tts(text):
+    lang = app["cfg"]["lang"]
+    if lang not in ("hi-IN", "te-IN") or app["MAC"]: return base_voice_tts(text)
+    try:                                              # Windows often has no Hindi or Telugu voice
+        from gtts import gTTS
+        path = os.path.join(tempfile.gettempdir(), f"voicebar-{time.time_ns()}.mp3")
+        gTTS(text, lang=lang[:2]).save(path)
+    except Exception:
+        return base_voice_tts(text)
+    ps = ("$p=New-Object -ComObject WMPlayer.OCX; $p.URL=$env:VB_MP3; Start-Sleep -Milliseconds 700; "
+          "while($p.playState -eq 3 -or $p.playState -eq 9){Start-Sleep -Milliseconds 100}; $p.close(); Remove-Item $env:VB_MP3")
+    return subprocess.Popen(["powershell", "-NoProfile", "-Command", ps], creationflags=NOWIN,
+                            env={**os.environ, "VB_MP3": path})
