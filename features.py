@@ -182,6 +182,8 @@ def barge_in(player):
     return rest
 
 def speak(text):
+    global last_answer
+    last_answer = text
     parts = [x for x in re.split(r"(?<=[.!?।])\s+", text.strip()) if x]
     i = 0
     while i < len(parts) and app["active"].is_set():
@@ -255,6 +257,9 @@ def buttons():
     def flip(e):
         cfg["always"] = not cfg.get("always"); save(); changed.set(); buttons_again()
     c.tag_bind("mode", "<Button-1>", flip)
+    c.create_rectangle(px(358), px(18), px(420), px(42), fill="#2a1f2b", outline="", tags=("btn", "report"))
+    c.create_text(px(389), px(30), text="⚑ REPORT", fill="#fda4af", font=(app["FONT"], -px(11), "bold"), tags=("btn", "report"))
+    c.tag_bind("report", "<Button-1>", lambda e: report())
 
 def buttons_again():
     app["c"].delete("mode"); app["buttons"]()
@@ -409,3 +414,13 @@ def tts(text):
           "while($p.playState -eq 3 -or $p.playState -eq 9){Start-Sleep -Milliseconds 100}; $p.close(); Remove-Item $env:VB_MP3")
     return subprocess.Popen(["powershell", "-NoProfile", "-Command", ps], creationflags=NOWIN,
                             env={**os.environ, "VB_MP3": path})
+
+# ---- reporting AI content (Microsoft Store policy 11.16) ----
+last_answer = ""
+
+def report():
+    """Opens a prefilled report; the person reviews and edits it before anything is sent."""
+    body = ("What was wrong or inappropriate:\n\n\nAI answer (remove anything private before submitting):\n"
+            + last_answer[:1500])
+    webbrowser.open("https://github.com/ramom8786-cpu/voice-command/issues/new?title="
+                    + quote("Report: AI content") + "&body=" + quote(body))
