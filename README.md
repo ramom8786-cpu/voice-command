@@ -14,8 +14,13 @@ Say "Hey Jarvis" (or your own wake name) and tell it what to do.
 
 ## Setup
 1. Download the app from Releases.
-2. Get a Gemini API key from https://aistudio.google.com
+2. Get your own free Gemini API key from https://aistudio.google.com
 3. Open Settings in the bar, paste your key and turn it on.
+
+**About API keys:** no key is included with this app. Every user needs
+their own. Your key is saved only on your computer, in an unencrypted
+file called .voicebar.json, and is sent to Google when the app uses
+Gemini. Free usage has limits. Never share your key or upload it to GitHub.
 
 ## Privacy
 While it is on, speech is sent to Google for recognition.
