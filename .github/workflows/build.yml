@@ -16,7 +16,7 @@ jobs:
         run: printf 'BUILD=%s\nREPO="%s"\n' "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" > version.py
       - if: runner.os == 'macOS'
         run: brew install portaudio
-      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests pyinstaller
+      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests gTTS pyinstaller
       - if: runner.os == 'Windows'
         shell: bash
         run: |
