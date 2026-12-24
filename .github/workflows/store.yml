@@ -1,0 +1,68 @@
+name: Store package
+on: [push, workflow_dispatch]
+jobs:
+  msix:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests gTTS pyinstaller
+      - name: Prepare Store version (the Store handles install and updates)
+        shell: bash
+        run: |
+          printf 'BUILD=0\nREPO=""\n' > version.py
+          grep -q 'root.after(500, offer_install)' app.pyw
+          sed -i 's/root.after(500, offer_install)/None/' app.pyw
+      - run: pyinstaller --onedir --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
+      - name: Add logos and manifest
+        shell: bash
+        run: |
+          mkdir -p dist/VoiceBar/Assets
+          python -c "
+          from PIL import Image
+          im = Image.open('icon.ico').convert('RGBA')
+          for name, size in (('StoreLogo', 50), ('Square44', 44), ('Square150', 150)):
+              im.resize((size, size), Image.LANCZOS).save(f'dist/VoiceBar/Assets/{name}.png')
+          "
+          cat > dist/VoiceBar/AppxManifest.xml <<END
+          <?xml version="1.0" encoding="utf-8"?>
+          <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+                   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+                   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+                   IgnorableNamespaces="uap rescap">
+            <Identity Name="OmPrasadRam.VoiceBar" Publisher="CN=9CECB5A4-DD15-4CA7-B5BB-7A5CD162F8D4"
+                      Version="1.0.$GITHUB_RUN_NUMBER.0" ProcessorArchitecture="x64"/>
+            <Properties>
+              <DisplayName>Voice Bar</DisplayName>
+              <PublisherDisplayName>Om Prasad Ram</PublisherDisplayName>
+              <Logo>Assets\\StoreLogo.png</Logo>
+            </Properties>
+            <Dependencies>
+              <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/>
+            </Dependencies>
+            <Resources><Resource Language="en-us"/></Resources>
+            <Applications>
+              <Application Id="VoiceBar" Executable="VoiceBar.exe" EntryPoint="Windows.FullTrustApplication">
+                <uap:VisualElements DisplayName="Voice Bar" Description="Floating voice assistant"
+                    BackgroundColor="transparent" Square150x150Logo="Assets\\Square150.png" Square44x44Logo="Assets\\Square44.png"/>
+              </Application>
+            </Applications>
+            <Capabilities>
+              <Capability Name="internetClient"/>
+              <rescap:Capability Name="runFullTrust"/>
+              <DeviceCapability Name="microphone"/>
+            </Capabilities>
+          </Package>
+          END
+      - name: Pack MSIX
+        shell: pwsh
+        run: |
+          $tool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName | Select-Object -Last 1
+          & $tool.FullName pack /d dist\VoiceBar /p VoiceBar.msix /o
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceBar-Store
+          path: VoiceBar.msix
