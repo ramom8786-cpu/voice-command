@@ -23,7 +23,8 @@ def setup(namespace):
     base_buttons = app["buttons"]
     global base_ack, base_run, base_gemini, base_voice_tts
     base_ack, base_run, base_gemini, base_voice_tts = app["ack"], app["run"], app["gemini"], app["tts"]
-    app["rec"].pause_threshold, app["rec"].non_speaking_duration = 0.8, 0.4   # don't cut sentences off
+    app["rec"].pause_threshold, app["rec"].non_speaking_duration = 0.6, 0.3   # don't cut sentences off
+    smooth_setup()
     app.update(hear=hear, wake_match=wake_match, ack=ack, run=run, gemini=gemini, tts=tts)
     app.update(buttons=buttons, settings=settings, voice=voice, speak=speak, listen=listen)
     theme(app["cfg"].get("theme"))
@@ -331,6 +332,7 @@ def find_file(name):
 
 def handle(command):
     command = re.sub(r"^hey ", "", command)
+    if instant(command): return True
     m = re.match(r"(?:find|open) (?:the |my )?(?:file|book|pdf|document) (?:called |named )?(.+)", command)
     if m: find_file(m[1]); return True
     m = re.match(r"play (?!.*\b(?:youtube|spotify|chrome)\b)(.+)", command)
@@ -338,8 +340,11 @@ def handle(command):
     return extras(command)
 
 # ---- better listening and languages ----
-LANGS = {"English (India)": "en-IN", "English (UK)": "en-GB", "English (US)": "en-US", "Hindi": "hi-IN", "Telugu": "te-IN"}
-SCRIPT_NAMES = {"jarvis": ["जार्विस", "జార్విస్"]}
+LANGS = {"English (India)": "en-IN", "English (UK)": "en-GB", "English (US)": "en-US", "Hindi": "hi-IN",
+         "Telugu": "te-IN", "Bengali": "bn-IN", "Tamil": "ta-IN", "Kannada": "kn-IN", "Malayalam": "ml-IN",
+         "Marathi": "mr-IN", "Gujarati": "gu-IN", "Spanish": "es-ES", "French": "fr-FR", "German": "de-DE",
+         "Japanese": "ja-JP"}
+SCRIPT_NAMES = {"jarvis": ["जार्विस", "జార్విస్", "জার্ভিস", "ஜார்விஸ்", "ಜಾರ್ವಿಸ್", "ജാർവിസ്", "જાર્વિસ", "ジャービス"]}
 
 def devices():
     """(default microphone, every device) - changes when headphones are plugged in or out."""
@@ -359,7 +364,10 @@ def flush():
         pass
 
 def hear(wait, limit=12):
+    global talking
     sr, rec = app["sr"], app["rec"]
+    if talking:
+        talking.wait(); talking = None; flush()
     try:
         audio = rec.listen(app["mic"], timeout=wait, phrase_time_limit=limit)
         return rec.recognize_google(audio, language=app["cfg"]["lang"]).lower()
@@ -381,8 +389,15 @@ def wake_match(said):
             return (said, " ".join(words[i + size:]))
     return None
 
+talking = None          # speech still playing while the action already runs
+QUICK = r"(okay|yes, |sure|opening |starting |searching |looking )"
+
 def ack(text):
-    base_ack(text); flush()
+    global talking
+    app["ui"]("mode", "speaking"); app["ui"]("status", text)
+    talking = app["tts"](text)
+    if not re.match(QUICK, text.lower()):        # questions and results finish first
+        talking.wait(); flush()
 
 def english(command):
     if command.isascii() or not command: return command
@@ -394,7 +409,8 @@ def run(command):
     base_run(english(command)); flush()
 
 def gemini(body):
-    language = {"hi-IN": "Hindi", "te-IN": "Telugu"}.get(app["cfg"]["lang"])
+    code = app["cfg"]["lang"]
+    language = None if code.startswith("en") else next((n for n, v in LANGS.items() if v == code), None)
     if language:
         part = body["systemInstruction"]["parts"][0]
         body = {**body, "systemInstruction": {"parts": [{"text": part["text"] +
@@ -403,7 +419,7 @@ def gemini(body):
 
 def tts(text):
     lang = app["cfg"]["lang"]
-    if lang not in ("hi-IN", "te-IN") or app["MAC"]: return base_voice_tts(text)
+    if lang.startswith("en") or app["MAC"] or re.match(QUICK, text.lower()): return base_voice_tts(text)
     try:                                              # Windows often has no Hindi or Telugu voice
         from gtts import gTTS
         path = os.path.join(tempfile.gettempdir(), f"voicebar-{time.time_ns()}.mp3")
@@ -424,3 +440,61 @@ def report():
             + last_answer[:1500])
     webbrowser.open("https://github.com/ramom8786-cpu/voice-command/issues/new?title="
                     + quote("Report: AI content") + "&body=" + quote(body))
+
+# ---- instant commands (no AI call) ----
+KEYS = {"scroll down": "pagedown", "scroll up": "pageup", "press enter": "enter", "go back": "alt+left",
+        "new tab": "ctrl+t", "next tab": "ctrl+tab", "volume up": "volumeup", "volume down": "volumedown",
+        "mute": "volumemute", "unmute": "volumemute", "pause": "playpause", "resume": "playpause",
+        "next song": "nexttrack", "previous song": "prevtrack", "minimize": "win+down",
+        "show desktop": "win+d", "select all": "ctrl+a", "copy": "ctrl+c", "paste": "ctrl+v", "undo": "ctrl+z"}
+
+def instant(command):
+    cfg = app["cfg"]
+    m = re.fullmatch(r"(?:speak|talk|reply|change language)(?: (?:in|to))? (\w+)(?: (india|uk|us))?", command)
+    if m:
+        want = m[1] if m[1] != "english" else f"english ({m[2] or 'india'})"
+        for name, code in LANGS.items():
+            if name.lower() == want:
+                cfg["lang"] = code; save(); changed.set()
+                app["ack"](f"Now using {name}."); return True
+    if command in KEYS:
+        keys = KEYS[command]
+        if app["MAC"]: keys = keys.replace("ctrl", "command").replace("alt+left", "command+[")
+        if command.startswith("volume"):
+            for _ in range(5): pyautogui.press(keys)
+        else:
+            pyautogui.hotkey(*keys.split("+"))
+        app["ui"]("status", command.title()); return True
+    m = (re.fullmatch(r"(?:open youtube and )?(?:search|play) (.+?) (?:on|in) youtube", command)
+         or re.fullmatch(r"(?:search youtube for|open youtube and (?:search|play)(?: for)?) (.+)", command))
+    if m:
+        app["ack"]("Searching YouTube.")
+        webbrowser.open("https://www.youtube.com/results?search_query=" + quote(m[1])); return True
+    return False
+
+# ---- no more blinking ----
+def smooth_setup():
+    """Leave the bar out of the app's own screenshots instead of hiding it."""
+    if app["MAC"] or not hasattr(app["ctypes"], "windll"): return
+    user32, root = app["ctypes"].windll.user32, app["root"]
+    root.update_idletasks()
+    window = user32.GetParent(root.winfo_id())
+    plain_ui, plain_do = app["ui"], app["do"]
+
+    def ui(*msg):
+        if msg[0] == "hide" and user32.SetWindowDisplayAffinity(window, 0x11): return
+        if msg[0] == "show": user32.SetWindowDisplayAffinity(window, 0)
+        plain_ui(*msg)
+
+    def do(a):
+        width, height = pyautogui.size()
+        x, y = a.get("x", 0) / 1000 * width, a.get("y", 0) / 1000 * height
+        left, top = root.winfo_x(), root.winfo_y()
+        covered = (a.get("action") in ("click", "double_click")
+                   and left <= x <= left + root.winfo_width() and top <= y <= top + root.winfo_height())
+        if covered: plain_ui("hide"); time.sleep(0.12)      # only step aside if the bar is in the way
+        try: plain_do(a)
+        finally:
+            if covered: plain_ui("show")
+
+    app.update(ui=ui, do=do)
