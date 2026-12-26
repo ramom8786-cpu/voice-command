@@ -9,7 +9,7 @@ app = {}                 # filled in by setup()
 page = None              # last screenshot, for follow-up questions
 talk = []                # short history about that page
 reminders = []
-THEMES = {"blue": ("#22d3ee", "#3b82f6", "#6366f1"), "purple": ("#ec4899", "#a855f7", "#7c3aed"),
+THEMES = {"rainbow": ("#fde047", "#22d3ee", "#f472b6"), "blue": ("#22d3ee", "#3b82f6", "#6366f1"), "purple": ("#ec4899", "#a855f7", "#7c3aed"),
           "green": ("#34d399", "#10b981", "#84cc16"), "red": ("#fb7185", "#ef4444", "#f97316"),
           "gold": ("#fde047", "#f59e0b", "#f97316")}
 AIRPORTS = {"bhubaneswar": "VEBS", "hyderabad": "VOHS", "delhi": "VIDP", "mumbai": "VABB",
@@ -18,15 +18,14 @@ ROUTINES = {"study mode": ["set a timer for 25 minutes", "search lofi study musi
             "work mode": ["open notepad", "open gmail"]}
 
 def setup(namespace):
-    global app, base_buttons
+    global app
     app = namespace
-    base_buttons = app["buttons"]
     global base_ack, base_run, base_gemini, base_voice_tts
     base_ack, base_run, base_gemini, base_voice_tts = app["ack"], app["run"], app["gemini"], app["tts"]
     app["rec"].pause_threshold, app["rec"].non_speaking_duration = 0.6, 0.3   # don't cut sentences off
     smooth_setup()
     app.update(hear=hear, wake_match=wake_match, ack=ack, run=run, gemini=gemini, tts=tts)
-    app.update(buttons=buttons, settings=settings, voice=voice, speak=speak, listen=listen)
+    app.update(buttons=lambda: None, draw=draw, say=say, animate=animate, settings=settings, voice=voice, speak=speak, listen=listen)
     theme(app["cfg"].get("theme"))
 
 def theme(name):
@@ -247,23 +246,6 @@ def listen():
             app["ui"]("off", "Emergency stop")
         except Exception as e:
             app["ui"]("status", str(e)[:60]); time.sleep(4)
-
-def buttons():
-    base_buttons()
-    c, px, cfg = app["c"], app["px"], app["cfg"]
-    always = cfg.get("always")
-    c.create_rectangle(px(232), px(18), px(350), px(42), fill="#3b1d5a" if always else "#1f2440", outline="", tags=("btn", "mode"))
-    c.create_text(px(291), px(30), text="● ALWAYS ON" if always else "HEY " + cfg["wake"].upper()[:9], fill="white",
-                  font=(app["FONT"], -px(11), "bold"), tags=("btn", "mode"))
-    def flip(e):
-        cfg["always"] = not cfg.get("always"); save(); changed.set(); buttons_again()
-    c.tag_bind("mode", "<Button-1>", flip)
-    c.create_rectangle(px(358), px(18), px(420), px(42), fill="#2a1f2b", outline="", tags=("btn", "report"))
-    c.create_text(px(389), px(30), text="⚑ REPORT", fill="#fda4af", font=(app["FONT"], -px(11), "bold"), tags=("btn", "report"))
-    c.tag_bind("report", "<Button-1>", lambda e: report())
-
-def buttons_again():
-    app["c"].delete("mode"); app["buttons"]()
 
 def settings():
     root, cfg = app["root"], app["cfg"]
@@ -498,3 +480,163 @@ def smooth_setup():
             if covered: plain_ui("show")
 
     app.update(ui=ui, do=do)
+
+
+# ---- the island: black, small when resting, expands when busy ----
+import math
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
+W, H = 520, 76
+isle = {"w": 200.0, "h": 44.0, "vw": 0.0, "vh": 0.0, "stamp": 0.0, "n": 0, "hits": [], "img": None, "item": None}
+fonts = {}
+
+def font(size, bold=False):
+    key = (int(size), bold)
+    if key not in fonts:
+        for name in (("seguisb.ttf" if bold else "segoeui.ttf"), "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"):
+            try: fonts[key] = ImageFont.truetype(name, key[0]); break
+            except OSError: fonts[key] = ImageFont.load_default()
+    return fonts[key]
+
+def say(text):
+    view = app["view"]
+    if text != view["text"] and not text.startswith(("Say “", "Listening. Just")): isle["stamp"] = time.time()
+    view["text"] = text
+
+def draw():
+    S = app["BASE"] * app["cfg"].get("scale", 1.0)
+    app["S"] = S
+    root, c = app["root"], app["c"]
+    w, h = int(W * S), int(H * S)
+    x = app["cfg"].get("pos", [(root.winfo_screenwidth() - w) // 2])[0]
+    y = app["cfg"].get("pos", [0, int(10 * S)])[1]
+    root.geometry(f"{w}x{h}+{x}+{y}"); c.config(width=w, height=h); c.delete("all")
+    isle["item"] = c.create_image(0, 0, anchor="nw")
+    c.bind("<ButtonPress-1>", lambda e: isle.update(down=(e.x_root, e.y_root)), add="+")
+    if not isle.get("bound"):
+        c.bind("<ButtonRelease-1>", click, add="+"); isle["bound"] = True
+
+def click(e):
+    down = isle.get("down", (e.x_root, e.y_root))
+    if abs(e.x_root - down[0]) + abs(e.y_root - down[1]) > 6: return       # that was a drag
+    for x1, y1, x2, y2, action in isle["hits"]:
+        if x1 <= e.x <= x2 and y1 <= e.y <= y2: return action()
+
+def flip():
+    app["cfg"]["always"] = not app["cfg"].get("always"); save(); changed.set()
+    say("Always on" if app["cfg"]["always"] else "Wake name needed")
+
+def glyph(d, kind, cx, cy, r, k):
+    white, t = (255, 255, 255), max(2, int(1.8 * k))
+    if kind == "power":
+        d.arc((cx - r, cy - r, cx + r, cy + r), -55, 235, fill=white, width=t); d.line((cx, cy - r - k, cx, cy), fill=white, width=t)
+    elif kind in ("close", "no"):
+        d.line((cx - r, cy - r, cx + r, cy + r), fill=white, width=t); d.line((cx + r, cy - r, cx - r, cy + r), fill=white, width=t)
+    elif kind == "yes":
+        d.line((cx - r, cy, cx - r / 4, cy + r * .7, cx + r, cy - r * .7), fill=white, width=t, joint="curve")
+    elif kind == "settings":
+        for dy, dx in ((-r * .8, r * .4), (0, -r * .4), (r * .8, r * .3)):
+            d.line((cx - r, cy + dy, cx + r, cy + dy), fill=white, width=t)
+            d.ellipse((cx + dx - 2.3 * k, cy + dy - 2.3 * k, cx + dx + 2.3 * k, cy + dy + 2.3 * k), fill=white)
+    elif kind == "report":
+        d.line((cx - r * .7, cy - r, cx - r * .7, cy + r), fill=white, width=t)
+        d.polygon((cx - r * .7, cy - r, cx + r, cy - r * .45, cx - r * .7, cy + r * .1), fill=white)
+    elif kind == "update":
+        d.line((cx, cy - r, cx, cy + r), fill=white, width=t); d.line((cx - r * .7, cy + r * .2, cx, cy + r, cx + r * .7, cy + r * .2), fill=white, width=t)
+    else:
+        d.text((cx, cy), kind, font=font(11 * k, True), fill=white, anchor="mm")
+
+def orb(size, colors, n, on):
+    big = Image.new("RGB", (size, size), (28, 28, 30))
+    if on:
+        d = ImageDraw.Draw(big)
+        for i, col in enumerate(colors):
+            a = n * 0.07 + i * 2.1
+            cx, cy = size / 2 + math.cos(a) * size * .24, size / 2 + math.sin(a) * size * .24
+            d.ellipse((cx - size * .36, cy - size * .36, cx + size * .36, cy + size * .36), fill=col)
+        big = big.filter(ImageFilter.GaussianBlur(size * .11))
+    mask = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    return big, mask.resize((size, size), Image.LANCZOS)
+
+def render(w, h, hover):
+    """One frame: the capsule is w x h (unscaled) inside the fixed window."""
+    S, cfg, view = app["S"], app["cfg"], app["view"]
+    k = 2 * S                                             # draw at double size for smooth edges
+    on = app["active"].is_set()
+    mode = view["mode"] if on else "idle"
+    colors = app["COLORS"]["listening" if mode == "idle" else mode]
+    n, hits = isle["n"], []
+    img = Image.new("RGB", (int(W * k), int(H * k)), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    left, top, cy = (W - w) / 2, 4, 4 + h / 2
+    d.rounded_rectangle((left * k, top * k, (left + w) * k, (top + h) * k), radius=h / 2 * k, outline=(44, 44, 46), width=max(1, int(k)))
+    size = int((h - 14) * k)
+    ball, mask = orb(size, colors, n, on)
+    img.paste(ball, (int((left + 7) * k), int((top + 7) * k)), mask)
+    wide = w > 340 and h > 54
+    name = cfg["wake"].title()
+    right = left + w - 10
+    if view["confirm"]:
+        row = [("no", (255, 69, 58), lambda: app["answer"].put(False)), ("yes", (48, 209, 88), lambda: app["answer"].put(True))]
+    elif hover and wide:
+        row = [("close", (44, 44, 46), app["root"].destroy), ("settings", (44, 44, 46), app["settings"]),
+               ("power", (48, 209, 88) if on else (72, 72, 74), app["toggle"]), ("report", (44, 44, 46), report),
+               ("Auto" if cfg.get("always") else "Hey", (94, 92, 230), flip)]
+        if view["update"]: row.append(("update", (10, 132, 255), lambda: app["install"](view["update"])))
+    else:
+        row = []
+    for kind, fill, action in row:
+        cx = right - 17
+        d.ellipse(((cx - 17) * k, (cy - 17) * k, (cx + 17) * k, (cy + 17) * k), fill=fill)
+        glyph(d, kind, cx * k, cy * k, 7 * k, k)
+        hits.append(((cx - 17) * S, (cy - 17) * S, (cx + 17) * S, (cy + 17) * S, action))
+        right -= 39
+    if not row:                                           # flowing voice wave, or an on/off dot
+        if wide or mode in ("thinking", "speaking"):
+            span = 76 if wide else 40
+            amp = {"idle": 1.5, "listening": 5, "thinking": 8, "speaking": 13}[mode]
+            for i, col in enumerate(colors):
+                pts = [((right - span + x) * k, (cy + math.sin(x * .13 + n * .28 + i * 2.1) * amp * math.sin(math.pi * x / span)) * k)
+                       for x in range(0, span + 1, 2)]
+                d.line(pts, fill=col, width=max(2, int(2 * k)), joint="curve")
+            right -= span + 10
+        else:
+            d.ellipse(((right - 14) * k, (cy - 4) * k, (right - 6) * k, (cy + 4) * k), fill=(48, 209, 88) if on else (99, 99, 102))
+            right -= 24
+    x = left + h + 4
+    def fit(text, f):
+        limit = (right - x - 6) * k
+        if d.textlength(text, font=f) <= limit: return text
+        while text and d.textlength(text + "…", font=f) > limit: text = text[:-1]
+        return text + "…"
+    if wide:
+        small, main = font(11 * k, True), font(14.5 * k)
+        d.text((x * k, (cy - 11) * k), fit(name.upper() + ("  ·  ALWAYS ON" if cfg.get("always") else ""), small), font=small, fill=(142, 142, 147), anchor="lm")
+        d.text((x * k, (cy + 8) * k), fit(view["text"], main), font=main, fill=(255, 255, 255), anchor="lm")
+    else:
+        f = font(14 * k, True)
+        d.text((x * k, cy * k), fit(name, f), font=f, fill=(255, 255, 255), anchor="lm")
+    small_img = img.resize((int(W * S), int(H * S)), Image.LANCZOS)
+    big = Image.new("L", (int(W * S) * 3, int(H * S) * 3), 0)
+    ImageDraw.Draw(big).rounded_rectangle(tuple(v * S * 3 for v in (left, top, left + w, top + h)), radius=h / 2 * S * 3, fill=255)
+    edge = big.resize(small_img.size).point(lambda v: 255 if v > 127 else 0)
+    frame = Image.new("RGB", small_img.size, app["KEY"]); frame.paste(small_img, mask=edge)
+    isle["hits"] = hits
+    return frame
+
+def animate():
+    root, view = app["root"], app["view"]
+    px_, py_ = root.winfo_pointerx() - root.winfo_rootx(), root.winfo_pointery() - root.winfo_rooty()
+    S = app["S"]
+    half = isle["w"] / 2 * S
+    hover = abs(px_ - W * S / 2) <= half and 0 <= py_ <= (isle["h"] + 8) * S
+    busy = view["mode"] in ("thinking", "speaking") and app["active"].is_set()
+    open_ = hover or busy or view["confirm"] or view["update"] or time.time() - isle["stamp"] < 3.5
+    target = (500, 64) if open_ else (200, 44)
+    for key, v, goal in (("w", "vw", target[0]), ("h", "vh", target[1])):     # springy motion
+        isle[v] = isle[v] * 0.62 + (goal - isle[key]) * 0.16
+        isle[key] += isle[v]
+    isle["n"] += 1
+    isle["img"] = ImageTk.PhotoImage(render(min(isle["w"], W - 4), min(isle["h"], H - 8), hover))
+    app["c"].itemconfig(isle["item"], image=isle["img"])
+    root.after(33, animate)
