@@ -1,6 +1,7 @@
 """Book reading, quiz, METAR, reminders, routines, briefing, themes."""
 import audioop, base64, collections, difflib, io, os, pathlib, re, subprocess, sys, tempfile, threading, time, webbrowser
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 from urllib.parse import quote
 import pyautogui, requests
@@ -22,7 +23,7 @@ def setup(namespace):
     app = namespace
     global base_ack, base_run, base_gemini, base_voice_tts
     base_ack, base_run, base_gemini, base_voice_tts = app["ack"], app["run"], app["gemini"], app["tts"]
-    app["rec"].pause_threshold, app["rec"].non_speaking_duration = 0.6, 0.3   # don't cut sentences off
+    app["rec"].pause_threshold, app["rec"].non_speaking_duration = 1.3, 0.4   # don't cut sentences off
     smooth_setup()
     app.update(hear=hear, wake_match=wake_match, ack=ack, run=run, gemini=gemini, tts=tts)
     app.update(buttons=lambda: None, draw=draw, say=say, animate=animate, settings=settings, voice=voice, speak=speak, listen=listen)
@@ -171,7 +172,7 @@ def barge_in(player):
     def rest():
         said, quiet = list(frames), 0
         per_second = mic.SAMPLE_RATE / mic.CHUNK
-        while quiet < per_second * 0.7 and len(said) < per_second * 10:
+        while quiet < per_second * 1.3 and len(said) < per_second * 45:
             chunk = mic.stream.read(mic.CHUNK); said.append(chunk)
             quiet = quiet + 1 if audioop.rms(chunk, mic.SAMPLE_WIDTH) < rec.energy_threshold else 0
         try:
@@ -219,6 +220,7 @@ def listen():
         try:
             with sr.Microphone(device_index=inputs().get(cfg.get("mic"))) as source:
                 app["mic"] = source
+                watch_voice(source)
                 app["rec"].adjust_for_ambient_noise(source, 0.6)
                 app["rec"].energy_threshold = min(max(app["rec"].energy_threshold, 80), 600)   # never too deaf or too jumpy
                 seen, checked = devices(), time.time()
@@ -236,9 +238,9 @@ def listen():
                             app["ack"]("Audio device changed. I'm using " + current[0]); changed.set()
                     m = app["wake_match"](said)
                     command = m[1].strip(" ,.") if m else (said if always else "")
-                    if m and not command: app["ack"]("Yes?"); command = app["hear"](6)
+                    if m and not command: app["ack"]("Yes?"); command = app["hear"](9)
                     if len(command) < 3 or not active.is_set() or changed.is_set() and not command: continue
-                    command = english(command)
+                    if not dictation(command): command = english(command)   # keep typed words as spoken
                     if cfg.get("always") and not m and re.search(SEND, command) and not app["confirm"](command):
                         continue
                     app["run"](command)
@@ -267,8 +269,9 @@ def settings():
         b.set(cfg.get(key) or "Windows default"); b.pack(); boxes[key] = b
     checks = {}
     for key, text in (("headphones", "I’m on headphones (interrupt by just speaking)"),
-                      ("always", "Always on (no wake name needed)")):
-        v = tk.BooleanVar(value=bool(cfg.get(key))); checks[key] = v
+                      ("always", "Always on (no wake name needed)"),
+                      ("roman", "Write Indian languages in English letters")):
+        v = tk.BooleanVar(value=bool(cfg.get(key, key == "roman"))); checks[key] = v
         tk.Checkbutton(w, text=text, variable=v, bg="#0b0b12", fg="white", selectcolor="#1b1b2b",
                        activebackground="#0b0b12", activeforeground="white").pack(anchor="w", pady=(10, 0))
     def done():
@@ -348,6 +351,7 @@ def flush():
 def hear(wait, limit=12):
     global talking
     sr, rec = app["sr"], app["rec"]
+    if limit >= 12: limit = 45
     if talking:
         talking.wait(); talking = None; flush()
     try:
@@ -388,7 +392,8 @@ def english(command):
     return out.lower().strip(" .")
 
 def run(command):
-    base_run(english(command)); flush()
+    if not type_out(command): base_run(english(command))
+    flush()
 
 def gemini(body):
     code = app["cfg"]["lang"]
@@ -399,19 +404,42 @@ def gemini(body):
                 f" Write spoken answers in {language}. Keep JSON keys, action names, CONTROL and translations of commands in English."}]}}
     return base_gemini(body)
 
+class Clip:
+    """Speaks one piece of text; has wait() and kill() like the English voice."""
+    def __init__(self, text, lang):
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.play, args=(text, lang), daemon=True)
+        self.thread.start()
+
+    def play(self, text, lang):
+        path = os.path.join(tempfile.gettempdir(), f"voicebar-{time.time_ns()}.mp3")
+        try:
+            from gtts import gTTS
+            gTTS(text, lang=lang, lang_check=False).save(path)
+            mm, name = app["ctypes"].windll.winmm, f"vb{time.time_ns()}"
+            state = app["ctypes"].create_unicode_buffer(64)
+            def mci(command): return mm.mciSendStringW(command, state, 64, None)
+            if mci(f'open "{path}" type mpegvideo alias {name}') or mci(f"play {name}"):
+                raise OSError("Windows could not play the voice")
+            while not self.stop.is_set():
+                mci(f"status {name} mode")
+                if state.value != "playing": break
+                time.sleep(0.05)
+            mci(f"close {name}")
+        except Exception as e:
+            app["ui"]("status", f"Voice error: {e}"[:70])
+        finally:
+            try: os.remove(path)
+            except OSError: pass
+
+    def wait(self): self.thread.join()
+    def kill(self): self.stop.set()
+    def poll(self): return None if self.thread.is_alive() else 0
+
 def tts(text):
     lang = app["cfg"]["lang"]
     if lang.startswith("en") or app["MAC"] or re.match(QUICK, text.lower()): return base_voice_tts(text)
-    try:                                              # Windows often has no Hindi or Telugu voice
-        from gtts import gTTS
-        path = os.path.join(tempfile.gettempdir(), f"voicebar-{time.time_ns()}.mp3")
-        gTTS(text, lang=lang[:2]).save(path)
-    except Exception:
-        return base_voice_tts(text)
-    ps = ("$p=New-Object -ComObject WMPlayer.OCX; $p.URL=$env:VB_MP3; Start-Sleep -Milliseconds 700; "
-          "while($p.playState -eq 3 -or $p.playState -eq 9){Start-Sleep -Milliseconds 100}; $p.close(); Remove-Item $env:VB_MP3")
-    return subprocess.Popen(["powershell", "-NoProfile", "-Command", ps], creationflags=NOWIN,
-                            env={**os.environ, "VB_MP3": path})
+    return Clip(text, lang[:2])
 
 # ---- reporting AI content (Microsoft Store policy 11.16) ----
 last_answer = ""
@@ -469,6 +497,7 @@ def smooth_setup():
         plain_ui(*msg)
 
     def do(a):
+        if a.get("action") == "type": a = {**a, "text": written(str(a.get("text", "")))}
         width, height = pyautogui.size()
         x, y = a.get("x", 0) / 1000 * width, a.get("y", 0) / 1000 * height
         left, top = root.winfo_x(), root.winfo_y()
@@ -486,7 +515,7 @@ def smooth_setup():
 import math
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
 W, H = 520, 76
-isle = {"w": 200.0, "h": 44.0, "vw": 0.0, "vh": 0.0, "stamp": 0.0, "n": 0, "hits": [], "img": None, "item": None}
+isle = {"w": 200.0, "h": 44.0, "vw": 0.0, "vh": 0.0, "stamp": 0.0, "voice": 0.0, "loud": 0, "labels": [], "n": 0, "hits": [], "img": None, "item": None}
 fonts = {}
 
 def font(size, bold=False):
@@ -604,18 +633,12 @@ def render(w, h, hover):
             d.ellipse(((right - 14) * k, (cy - 4) * k, (right - 6) * k, (cy + 4) * k), fill=(48, 209, 88) if on else (99, 99, 102))
             right -= 24
     x = left + h + 4
-    def fit(text, f):
-        limit = (right - x - 6) * k
-        if d.textlength(text, font=f) <= limit: return text
-        while text and d.textlength(text + "…", font=f) > limit: text = text[:-1]
-        return text + "…"
+    room = right - x - 6
     if wide:
-        small, main = font(11 * k, True), font(14.5 * k)
-        d.text((x * k, (cy - 11) * k), fit(name.upper() + ("  ·  ALWAYS ON" if cfg.get("always") else ""), small), font=small, fill=(142, 142, 147), anchor="lm")
-        d.text((x * k, (cy + 8) * k), fit(view["text"], main), font=main, fill=(255, 255, 255), anchor="lm")
+        title = name.upper() + ("  ·  ALWAYS ON" if cfg.get("always") else "")
+        isle["labels"] = [(x, cy - 11, title, 11, "bold", "#8e8e93", room), (x, cy + 8, view["text"], 14.5, "normal", "#ffffff", room)]
     else:
-        f = font(14 * k, True)
-        d.text((x * k, cy * k), fit(name, f), font=f, fill=(255, 255, 255), anchor="lm")
+        isle["labels"] = [(x, cy, name, 14, "bold", "#ffffff", room)]
     small_img = img.resize((int(W * S), int(H * S)), Image.LANCZOS)
     big = Image.new("L", (int(W * S) * 3, int(H * S) * 3), 0)
     ImageDraw.Draw(big).rounded_rectangle(tuple(v * S * 3 for v in (left, top, left + w, top + h)), radius=h / 2 * S * 3, fill=255)
@@ -631,7 +654,7 @@ def animate():
     half = isle["w"] / 2 * S
     hover = abs(px_ - W * S / 2) <= half and 0 <= py_ <= (isle["h"] + 8) * S
     busy = view["mode"] in ("thinking", "speaking") and app["active"].is_set()
-    open_ = hover or busy or view["confirm"] or view["update"] or time.time() - isle["stamp"] < 3.5
+    open_ = hover or busy or view["confirm"] or view["update"] or time.time() - isle["stamp"] < 12 or time.time() - isle["voice"] < 4
     target = (500, 64) if open_ else (200, 44)
     for key, v, goal in (("w", "vw", target[0]), ("h", "vh", target[1])):     # springy motion
         isle[v] = isle[v] * 0.62 + (goal - isle[key]) * 0.16
@@ -639,4 +662,99 @@ def animate():
     isle["n"] += 1
     isle["img"] = ImageTk.PhotoImage(render(min(isle["w"], W - 4), min(isle["h"], H - 8), hover))
     app["c"].itemconfig(isle["item"], image=isle["img"])
+    words()
     root.after(33, animate)
+
+def watch_voice(source):
+    """Notice when someone is speaking, so the bar does not fold up mid-sentence."""
+    read = source.stream.read
+    def listening_read(size):
+        chunk = read(size)
+        loud = audioop.rms(chunk, source.SAMPLE_WIDTH) > app["rec"].energy_threshold
+        isle["loud"] = isle["loud"] + 1 if loud else 0
+        if isle["loud"] >= 3: isle["voice"] = time.time()
+        return chunk
+    source.stream.read = listening_read
+
+def words():
+    c, S = app["c"], app["S"]
+    c.delete("words")
+    for x, y, text, size, weight, color, room in isle["labels"]:
+        text = written(text)
+        face = tkfont.Font(family=app["FONT"], size=-int(size * S), weight=weight)
+        limit = room * S
+        if face.measure(text) > limit:
+            while text and face.measure(text + "…") > limit: text = text[:-1]
+            text += "…"
+        c.create_text(x * S, y * S, text=text, font=face, fill=color, anchor="w", tags="words")
+
+# ---- typing in any language ----
+BEFORE = [r"(?:type|write) (?!of\b)", r"(?:लिखो|लिखें|टाइप करो) ", r"(?:escribe|écris|tape|schreib|schreibe|tippe) "]
+AFTER = [r" (?:लिखो|लिखें|लिख दो|टाइप करो|टाइप करें)", r" (?:టైప్ చేయి|టైప్ చెయ్యి|రాయి|రాయండి)", r" (?:টাইপ করো|লেখো|লিখুন)",
+         r" (?:டைப் செய்|டைப் பண்ணு|எழுது)", r" (?:ಟೈಪ್ ಮಾಡು|ಬರೆಯಿರಿ|ಬರೆ)", r" (?:ടൈപ്പ് ചെയ്യൂ|എഴുതൂ|എഴുതുക)",
+         r" (?:लिहा|टाइप करा)", r" (?:લખો|ટાઇપ કરો)", r"(?:と入力して|と書いて|と入力)"]
+
+def dictation(command):
+    """The words to type, exactly as spoken, or None."""
+    command = command.strip(" .।。")
+    for start in BEFORE:
+        m = re.fullmatch(start + r"(.+)", command)
+        if m: return m[1]
+    for end in AFTER:
+        m = re.fullmatch(r"(.+?)" + end, command)
+        if m: return m[1]
+    return None
+
+def type_out(command):
+    text = dictation(command)
+    if not text or "whatsapp" in text.lower(): return False
+    names = "|".join(n.lower() for n in LANGS if not n.startswith("English"))
+    m = re.fullmatch(rf"(.+?) in ({names})", text) or re.fullmatch(rf"in ({names}) (.+)", text)
+    if m:                                             # "type good morning in hindi"
+        words, language = (m[1], m[2]) if m.re.pattern.startswith("(.+?)") else (m[2], m[1])
+        text = ai(f"Translate into {language.title()}, in its own script. Output only the translation.", words)
+    spoken = text                                     # own script, so it is pronounced properly
+    text = written(text)
+    app["pyperclip"].copy(text)                       # pasting works for every script
+    time.sleep(0.05)
+    pyautogui.hotkey("command" if app["MAC"] else "ctrl", "v")
+    app["ack"](spoken)                                # read it back
+    return True
+
+# ---- Indian languages in English letters (speech stays in the language) ----
+def pairs(chars, sounds): return dict(zip(chars, sounds.split()))
+VOWELS = pairs("अआइईउऊऋएऐओऔऍऑऎऒ", "a aa i ee u oo ri e ai o au e o e o")
+MARKS = pairs("ािीुूृेैोौॅॉॆॊ", "a i ee u oo ri e ai o au e o e o")
+CONSONANTS = pairs("कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहळऱऩऴ",
+                   "k kh g gh n ch chh j jh n t th d dh n t th d dh n p ph b bh m y r l v sh sh s h l r n zh")
+BLOCKS = (0x0980, 0x0A80, 0x0B80, 0x0C00, 0x0C80, 0x0D00)   # Bengali, Gujarati, Tamil, Telugu, Kannada, Malayalam
+
+def romanize(word, drop_a):
+    parts = []                                    # [consonant, vowel, ending, is the unwritten 'a']
+    for ch in word:
+        if ch in CONSONANTS: parts.append([CONSONANTS[ch], "a", "", True])
+        elif ch in VOWELS: parts.append(["", VOWELS[ch], "", False])
+        elif ch in MARKS and parts: parts[-1][1], parts[-1][3] = MARKS[ch], False
+        elif ch == "्" and parts: parts[-1][1], parts[-1][3] = "", False
+        elif ch in "ंँ" and parts: parts[-1][2] = "n"
+        elif ch == "ः" and parts: parts[-1][2] = "h"
+        elif ch != "़": parts.append([ch, "", "", False])
+    if drop_a:                                    # "करता" reads karta, not karata
+        for i in range(len(parts) - 1, 0, -1):
+            c, v, end, unwritten = parts[i]
+            if not unwritten or end: continue
+            last = i == len(parts) - 1
+            if last or (parts[i - 1][1] and parts[i + 1][0] and parts[i + 1][1]): parts[i][1] = ""
+    return "".join(c + v + end for c, v, end, _ in parts)
+
+def written(text):
+    if not app["cfg"].get("roman", True): return text
+    def convert(match):
+        word, drop = match[0], True
+        for start in BLOCKS:
+            if start <= ord(word[0]) < start + 0x80:
+                drop = start in (0x0980, 0x0A80)          # South Indian languages keep the final 'a'
+                word = "".join(chr(ord(c) - start + 0x0900) if start <= ord(c) < start + 0x80 else c for c in word)
+        return romanize(word, drop)
+    text = re.sub("[\u200c\u200d]", "", text).replace("।", ".")
+    return re.sub("[\u0900-\u0963\u0970-\u0d7f]+", convert, text)
