@@ -8,14 +8,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests gTTS pyinstaller
+      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests gTTS edge-tts python-docx python-pptx openpyxl pyinstaller
       - name: Prepare Store version (the Store handles install and updates)
         shell: bash
         run: |
           printf 'BUILD=0\nREPO=""\n' > version.py
           grep -q 'root.after(500, offer_install)' app.pyw
           sed -i 's/root.after(500, offer_install)/None/' app.pyw
-      - run: pyinstaller --onedir --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
+      - run: pyinstaller --onedir --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition --collect-data docx --collect-data pptx app.pyw
       - name: Add logos and manifest
         shell: bash
         run: |
