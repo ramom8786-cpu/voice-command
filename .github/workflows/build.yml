@@ -16,7 +16,7 @@ jobs:
         run: printf 'BUILD=%s\nREPO="%s"\n' "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" > version.py
       - if: runner.os == 'macOS'
         run: brew install portaudio
-      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests gTTS pyinstaller
+      - run: pip install SpeechRecognition PyAudio pyautogui pyperclip pillow requests gTTS edge-tts python-docx python-pptx openpyxl pyinstaller
       - if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -28,10 +28,10 @@ jobs:
               StringStruct('FileDescription', 'Voice Bar by Om Prasad'), StringStruct('LegalCopyright', 'Om Prasad')])]),
               VarFileInfo([VarStruct('Translation', [1033, 1200])])])
           END
-          pyinstaller --version-file ver.txt --onefile --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
+          pyinstaller --version-file ver.txt --onefile --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition --collect-data docx --collect-data pptx app.pyw
       - if: runner.os == 'macOS'
         run: |
-          pyinstaller --windowed --icon icon.ico --name VoiceBar --collect-all speech_recognition app.pyw
+          pyinstaller --windowed --icon icon.ico --name VoiceBar --collect-all speech_recognition --collect-data docx --collect-data pptx app.pyw
           plutil -insert NSMicrophoneUsageDescription -string "VoiceBar listens for your voice commands." dist/VoiceBar.app/Contents/Info.plist
           codesign --force --deep --sign - dist/VoiceBar.app
           cd dist && ditto -c -k --keepParent VoiceBar.app VoiceBar-mac.zip
