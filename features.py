@@ -1,10 +1,12 @@
-"""Book reading, quiz, METAR, reminders, routines, briefing, themes."""
+"""Book reading, quiz, reminders, routines, briefing, themes."""
 import audioop, base64, collections, difflib, io, os, pathlib, re, subprocess, sys, tempfile, threading, time, webbrowser
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
 from urllib.parse import quote
-import pyautogui, requests
+import pyautogui
+import brain
+import make
 
 app = {}                 # filled in by setup()
 page = None              # last screenshot, for follow-up questions
@@ -13,8 +15,6 @@ reminders = []
 THEMES = {"rainbow": ("#fde047", "#22d3ee", "#f472b6"), "blue": ("#22d3ee", "#3b82f6", "#6366f1"), "purple": ("#ec4899", "#a855f7", "#7c3aed"),
           "green": ("#34d399", "#10b981", "#84cc16"), "red": ("#fb7185", "#ef4444", "#f97316"),
           "gold": ("#fde047", "#f59e0b", "#f97316")}
-AIRPORTS = {"bhubaneswar": "VEBS", "hyderabad": "VOHS", "delhi": "VIDP", "mumbai": "VABB",
-            "kolkata": "VECC", "bangalore": "VOBL", "bengaluru": "VOBL", "chennai": "VOMM"}
 ROUTINES = {"study mode": ["set a timer for 25 minutes", "search lofi study music youtube"],
             "work mode": ["open notepad", "open gmail"]}
 
@@ -25,6 +25,9 @@ def setup(namespace):
     base_ack, base_run, base_gemini, base_voice_tts = app["ack"], app["run"], app["gemini"], app["tts"]
     app["rec"].pause_threshold, app["rec"].non_speaking_duration = 1.3, 0.4   # don't cut sentences off
     smooth_setup()
+    brain.setup(app, ai, save)
+    app["pyautogui"] = pyautogui
+    make.setup(app)
     app.update(hear=hear, wake_match=wake_match, ack=ack, run=run, gemini=gemini, tts=tts)
     app.update(buttons=lambda: None, draw=draw, say=say, animate=animate, settings=settings, voice=voice, speak=speak, listen=listen)
     theme(app["cfg"].get("theme"))
@@ -67,27 +70,37 @@ def explain(command, fresh):
     app["speak"](answer)
 
 def quiz(topic):
+    """Questions from the page on screen or a subject; scores are kept per subject."""
+    image = None
+    if re.fullmatch(r"(this|the)( page| chapter| notes?)?", topic):
+        image, topic = capture(), "my notes"
+    elif re.search(r"weak", topic):
+        weak = weakest()
+        if not weak: return app["ack"]("Take a few quizzes first.")
+        topic = weak[0][0]
     asked, score, total = [], 0, 0
     app["ack"](f"Quiz on {topic}. Say stop to finish.")
     while app["active"].is_set():
-        q = ai("Ask ONE short exam question for a student pilot. Question only.", f"Topic: {topic}. Not these: {asked[-10:]}")
-        if not q.endswith("?"): return app["ack"](q)
-        asked.append(q); app["ack"](q)
-        reply = app["hear"](20, 20) or app["hear"](10, 20)
-        if not reply or re.search(r"\b(stop|exit|finish|enough)\b", reply): break
-        mark = ai("Mark the answer. Begin with 'Correct.' or 'Not quite.' then explain in under 35 words.",
-                  f"Question: {q}\nAnswer: {reply}")
+        made = ai("Write ONE short exam question for a student and its correct answer, as: question || answer."
+                  + (" Use only the page in the image." if image else ""), f"Topic: {topic}. Not these: {asked[-10:]}", image)
+        if "||" not in made: return app["ack"](made[:200])
+        question, correct = (x.strip() for x in made.split("||", 1))
+        asked.append(question); app["ack"](question)
+        said = app["hear"](20, 20) or app["hear"](10, 20)
+        if not said or re.search(r"\b(stop|exit|finish|enough)\b|बस", said): break
+        mark = ai("Mark the student's answer against the reference. Begin with 'Correct.' or 'Not quite.' then explain "
+                  "in under 35 words.", f"Question: {question}\nReference: {correct}\nStudent: {said}")
+        if not mark.startswith(("Correct", "Not quite")): return app["ack"](mark)
         total += 1; score += mark.startswith("Correct")
         app["ack"](mark)
+    if total and not image:
+        record = app["cfg"].setdefault("scores", {}).setdefault(topic, [0, 0])
+        record[0] += score; record[1] += total; save()
     app["ack"](f"You got {score} out of {total}.")
 
-def metar(command):
-    code = next((c for city, c in AIRPORTS.items() if city in command), None)
-    if not code: return app["ack"]("Name a city, such as Bhubaneswar or Hyderabad.")
-    raw = requests.get("https://aviationweather.gov/api/data/metar", params={"ids": code, "format": "raw"}, timeout=10).text.strip()
-    if not raw: return app["ack"]("No report is available right now.")
-    app["speak"](ai("Decode this METAR in plain English in under 70 words. Include its observation time in UTC.", raw)
-                 + " This is for study only, not flight planning.")
+def weakest():
+    scores = app["cfg"].get("scores", {})
+    return sorted(((t, r / n) for t, (r, n) in scores.items() if n), key=lambda x: x[1])
 
 def remind(amount, unit, what):
     seconds = int(amount) * {"second": 1, "minute": 60, "hour": 3600}[unit]
@@ -123,8 +136,7 @@ def extras(command):
         app["speak"](app["reply"]("Give me a short morning briefing with the weather and today's news headlines"))
         return True
     m = re.match(r"(?:quiz me|test me)(?: on| about)? ?(.*)", command)
-    if m: quiz(m[1] or "aviation meteorology"); return True
-    if "metar" in command or "airport weather" in command: metar(command); return True
+    if m: quiz(m[1] or "general knowledge"); return True
     fresh = re.search(r"\b(explain|read|summari[sz]e|translate|solve|meaning|mean|what('s| is))\b.*"
                       r"\b(screen|page|this|image|picture|diagram|paragraph|chart|question)\b", command)
     follow = page and re.match(r"(explain|again|simpler|tell me more|give( me)? (an )?example|in \w+$|why|how so)", command)
@@ -139,11 +151,12 @@ SEND = r"\b(send|message|reply|whatsapp .*(type|say)|delete|email)\b"
 def voice():
     if app["MAC"]: return subprocess.Popen(["say", "-v", "Samantha", "-f", "-"], stdin=subprocess.PIPE)
     ps = ("[Console]::InputEncoding=[Text.Encoding]::UTF8; $v=New-Object -ComObject SAPI.SpVoice; "
-          "$f=$v.GetVoices('Gender=Female'); if($f.Count){$v.Voice=$f.Item(0)}; "
+          "$f=$v.GetVoices('Gender='+$env:VB_SEX); if($f.Count){$v.Voice=$f.Item(0)}; "
           "foreach($o in $v.GetAudioOutputs()){if($o.GetDescription() -eq $env:VB_OUT){$v.AudioOutput=$o}}; "
-          "$v.Rate=1; [void]$v.Speak([Console]::In.ReadToEnd())")
+          "$v.Rate=[int]$env:VB_RATE; [void]$v.Speak([Console]::In.ReadToEnd())")
     return subprocess.Popen(["powershell", "-NoProfile", "-Command", ps], stdin=subprocess.PIPE, creationflags=NOWIN,
-                            env={**os.environ, "VB_OUT": app["cfg"].get("speaker", "")})
+                            env={**os.environ, "VB_OUT": app["cfg"].get("speaker", ""),
+                                 "VB_SEX": app["cfg"].get("gender", "Female"), "VB_RATE": str(app["cfg"].get("rate", 1))})
 
 def outputs():
     if app["MAC"]: return []
@@ -229,6 +242,7 @@ def listen():
                     always = cfg.get("always")
                     app["ui"]("mode", "listening")
                     app["ui"]("status", "Listening. Just speak." if always else f"Say “Hey {cfg['wake']}”")
+                    brain.run_due()
                     said = app["hear"](3)
                     if said: app["ui"]("status", "Heard: " + said)
                     if time.time() - checked > 5:
@@ -237,7 +251,7 @@ def listen():
                             while app["spare"]: app["spare"].pop().kill()
                             app["ack"]("Audio device changed. I'm using " + current[0]); changed.set()
                     m = app["wake_match"](said)
-                    command = m[1].strip(" ,.") if m else (said if always else "")
+                    command = m[1].strip(" ,.") if m else (said if always or time.time() < brain.state["follow"] else "")
                     if m and not command: app["ack"]("Yes?"); command = app["hear"](9)
                     if len(command) < 3 or not active.is_set() or changed.is_set() and not command: continue
                     if not dictation(command): command = english(command)   # keep typed words as spoken
@@ -270,8 +284,10 @@ def settings():
     checks = {}
     for key, text in (("headphones", "I’m on headphones (interrupt by just speaking)"),
                       ("always", "Always on (no wake name needed)"),
-                      ("roman", "Write Indian languages in English letters")):
-        v = tk.BooleanVar(value=bool(cfg.get(key, key == "roman"))); checks[key] = v
+                      ("roman", "Write Indian languages in English letters"),
+                      ("history", "Save our conversations on this computer"),
+                      ("natural", "Natural online voice")):
+        v = tk.BooleanVar(value=bool(cfg.get(key, key in ("roman", "natural")))); checks[key] = v
         tk.Checkbutton(w, text=text, variable=v, bg="#0b0b12", fg="white", selectcolor="#1b1b2b",
                        activebackground="#0b0b12", activeforeground="white").pack(anchor="w", pady=(10, 0))
     def done():
@@ -317,6 +333,9 @@ def find_file(name):
 
 def handle(command):
     command = re.sub(r"^hey ", "", command)
+    if brain.handle(command): return True
+    if make.handle(command): return True
+    if tools(command): return True
     if instant(command): return True
     m = re.match(r"(?:find|open) (?:the |my )?(?:file|book|pdf|document) (?:called |named )?(.+)", command)
     if m: find_file(m[1]); return True
@@ -404,6 +423,22 @@ def gemini(body):
                 f" Write spoken answers in {language}. Keep JSON keys, action names, CONTROL and translations of commands in English."}]}}
     return base_gemini(body)
 
+VOICES = {"en-IN": ("Neerja", "Prabhat"), "en-US": ("Aria", "Guy"), "en-GB": ("Sonia", "Ryan"), "hi-IN": ("Swara", "Madhur"),
+          "te-IN": ("Shruti", "Mohan"), "bn-IN": ("Tanishaa", "Bashkar"), "ta-IN": ("Pallavi", "Valluvar"),
+          "kn-IN": ("Sapna", "Gagan"), "ml-IN": ("Sobhana", "Midhun"), "mr-IN": ("Aarohi", "Manohar"),
+          "gu-IN": ("Dhwani", "Niranjan"), "es-ES": ("Elvira", "Alvaro"), "fr-FR": ("Denise", "Henri"),
+          "de-DE": ("Katja", "Conrad"), "ja-JP": ("Nanami", "Keita")}
+
+def make_audio(text, lang, path):
+    cfg = app["cfg"]
+    try:
+        import edge_tts                                  # human-sounding online voices
+        name = VOICES[lang][cfg.get("gender") == "Male"]
+        edge_tts.Communicate(text, f"{lang}-{name}Neural", rate=f"{(cfg.get('rate', 1) - 1) * 8:+d}%").save_sync(path)
+    except Exception:
+        from gtts import gTTS
+        gTTS(text, lang=lang[:2], lang_check=False).save(path)
+
 class Clip:
     """Speaks one piece of text; has wait() and kill() like the English voice."""
     def __init__(self, text, lang):
@@ -414,8 +449,7 @@ class Clip:
     def play(self, text, lang):
         path = os.path.join(tempfile.gettempdir(), f"voicebar-{time.time_ns()}.mp3")
         try:
-            from gtts import gTTS
-            gTTS(text, lang=lang, lang_check=False).save(path)
+            make_audio(text, lang, path)
             mm, name = app["ctypes"].windll.winmm, f"vb{time.time_ns()}"
             state = app["ctypes"].create_unicode_buffer(64)
             def mci(command): return mm.mciSendStringW(command, state, 64, None)
@@ -427,7 +461,8 @@ class Clip:
                 time.sleep(0.05)
             mci(f"close {name}")
         except Exception as e:
-            app["ui"]("status", f"Voice error: {e}"[:70])
+            if lang.startswith("en"): base_voice_tts(text).wait()
+            else: app["ui"]("status", f"Voice error: {e}"[:70])
         finally:
             try: os.remove(path)
             except OSError: pass
@@ -438,8 +473,8 @@ class Clip:
 
 def tts(text):
     lang = app["cfg"]["lang"]
-    if lang.startswith("en") or app["MAC"] or re.match(QUICK, text.lower()): return base_voice_tts(text)
-    return Clip(text, lang[:2])
+    if app["MAC"] or (lang.startswith("en") and not app["cfg"].get("natural", True)): return base_voice_tts(text)
+    return Clip(text, lang)
 
 # ---- reporting AI content (Microsoft Store policy 11.16) ----
 last_answer = ""
@@ -758,3 +793,34 @@ def written(text):
         return romanize(word, drop)
     text = re.sub("[\u200c\u200d]", "", text).replace("।", ".")
     return re.sub("[\u0900-\u0963\u0970-\u0d7f]+", convert, text)
+
+# ---- handy tools: exact answers worked out on the laptop, no AI ----
+UNITS = {}                                   # name -> (kind, size in the base unit)
+for kind, size, names in (
+        ("length", 1852, "nautical mile|nautical miles|nm"), ("length", 1000, "kilometre|kilometres|kilometer|kilometers|km"),
+        ("length", 1609.344, "mile|miles"), ("length", 0.3048, "foot|feet|ft"), ("length", 1, "metre|metres|meter|meters"),
+        ("speed", 0.514444, "knot|knots"), ("speed", 1 / 3.6, "kmph|km per hour|kilometres per hour|kilometers per hour"),
+        ("speed", 0.44704, "mph|miles per hour"), ("pressure", 1, "hpa|hectopascal|hectopascals|millibar|millibars"),
+        ("pressure", 33.8639, "inches of mercury|inch of mercury|inhg"), ("weight", 1, "kg|kilo|kilos|kilograms"),
+        ("weight", 0.453592, "pound|pounds|lbs"), ("volume", 1, "litre|litres|liter|liters"), ("volume", 3.785411784, "gallon|gallons")):
+    for unit in names.split("|"): UNITS[unit] = (kind, size)
+
+def convert(value, a, b):
+    if {a, b} <= {"celsius", "fahrenheit"} and a != b:
+        return value * 9 / 5 + 32 if a == "celsius" else (value - 32) * 5 / 9
+    if a in UNITS and b in UNITS and UNITS[a][0] == UNITS[b][0]:
+        return value * UNITS[a][1] / UNITS[b][1]
+    return None
+
+def tools(command):
+    m = re.match(r"convert ([\d.]+) (?:degrees? )?(.+?) (?:to|into|in) (?:degrees? )?(.+)", command)
+    if m:
+        try: result = convert(float(m[1]), m[2].strip(), m[3].strip(" ."))
+        except ValueError: result = None
+        if result is None: return False
+        app["ack"](f"{m[1]} {m[2]} is {round(result, 2):g} {m[3]}."); return True
+    if re.search(r"(my )?weak (topic|subject)s?$", command) and not command.startswith(("quiz", "test")):
+        weak = weakest()[:3]
+        app["ack"]("Practise " + ", ".join(f"{t}, {int(p * 100)} percent" for t, p in weak) if weak else "Take a few quizzes first.")
+        return True
+    return False
