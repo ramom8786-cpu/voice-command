@@ -16,6 +16,9 @@ jobs:
           grep -q 'root.after(500, offer_install)' app.pyw
           sed -i 's/root.after(500, offer_install)/None/' app.pyw
       - run: pyinstaller --onedir --noconsole --icon icon.ico --name VoiceBar --collect-all speech_recognition --collect-data docx --collect-data pptx app.pyw
+      - name: Remove a template folder that the MSIX packer rejects
+        shell: bash
+        run: find dist -type d -name default-docx-template -prune -exec rm -rf {} +
       - name: Add logos and manifest
         shell: bash
         run: |
